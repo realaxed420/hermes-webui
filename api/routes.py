@@ -115,6 +115,8 @@ from api.onboarding import (
     get_onboarding_status,
     complete_onboarding,
 )
+from api.insights_api import get_insights_report
+from api.rate_limits_api import get_rate_limits
 
 # Approval system (optional -- graceful fallback if agent not available)
 try:
@@ -276,6 +278,28 @@ def handle_get(handler, parsed) -> bool:
 
     if parsed.path == "/api/onboarding/status":
         return j(handler, get_onboarding_status())
+
+    if parsed.path == '/api/insights':
+        qs = parse_qs(parsed.query)
+        try:
+            days = int(qs.get('days', ['30'])[0])
+        except (TypeError, ValueError):
+            return bad(handler, 'days must be an integer', 400)
+        if days < 1 or days > 3650:
+            return bad(handler, 'days must be between 1 and 3650', 400)
+        source = (qs.get('source', [''])[0] or '').strip() or None
+        settings = load_settings()
+        payload = get_insights_report(days=days, source=source)
+        payload['sync_to_insights'] = bool(settings.get('sync_to_insights'))
+        return j(handler, payload)
+
+    if parsed.path == '/api/rate_limits':
+        qs = parse_qs(parsed.query)
+        session_id = (qs.get('session_id', [''])[0] or '').strip() or None
+        model_hint = (qs.get('model', [''])[0] or '').strip() or None
+        force_raw = (qs.get('force', [''])[0] or '').strip().lower()
+        force = force_raw in ('1', 'true', 'yes', 'refresh')
+        return j(handler, get_rate_limits(session_id=session_id, model_hint=model_hint, force=force))
 
     if parsed.path.startswith("/static/"):
         return _serve_static(handler, parsed)

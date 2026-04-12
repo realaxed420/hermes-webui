@@ -575,29 +575,42 @@ async function checkInflightOnBoot(sid) {
 }
 
 function syncTopbar(){
+  const topbarTitle=$('topbarTitle');
+  const topbarMeta=$('topbarMeta');
+  const clearBtn=$('btnClearConv');
+  const profileLabel=$('profileChipLabel');
+  const sidebarName=$('sidebarWsName');
+  const sidebarPath=$('sidebarWsPath');
+  const modelSelect=$('modelSelect');
+
   if(!S.session){
     document.title=window._botName||'Hermes';
-    // Show default workspace name even without a session
-    const sidebarName=$('sidebarWsName');
-    if(sidebarName && sidebarName.textContent==='Workspace'){
-      sidebarName.textContent=t('no_workspace');
-    }
+    if(topbarTitle) topbarTitle.textContent=window._botName||'Hermes';
+    if(topbarMeta) topbarMeta.textContent=t('new_conversation');
+    if(clearBtn) clearBtn.style.display='none';
+    if(profileLabel) profileLabel.textContent=S.activeProfile||'default';
+    if(sidebarName && sidebarName.textContent==='Workspace') sidebarName.textContent=t('no_workspace');
+    const fallbackModel=(modelSelect&&modelSelect.value)||'';
+    if($('modelChip')) $('modelChip').textContent=getModelLabel(fallbackModel||'openai/gpt-5.4-mini');
+    _fetchRateLimits().catch(()=>{});
     return;
   }
+
   const sessionTitle=S.session.title||t('untitled');
-  $('topbarTitle').textContent=sessionTitle;
-  document.title=sessionTitle+' \u2014 '+(window._botName||'Hermes');
+  if(topbarTitle) topbarTitle.textContent=sessionTitle;
+  document.title=sessionTitle+' — '+(window._botName||'Hermes');
   const vis=S.messages.filter(m=>m&&m.role&&m.role!=='tool');
-  $('topbarMeta').textContent=t('n_messages',vis.length);
-  // If a profile switch just happened, apply its model rather than the session's stale value.
-  // S._pendingProfileModel is set by switchToProfile() and cleared here after one application.
+  if(topbarMeta) topbarMeta.textContent=t('n_messages',vis.length);
+  // Populate the dropdown from the latest server model list before applying the session value,
+  // so newly switched providers/profiles render the correct labels.
+  if(S._pendingProfileModel===undefined) S._pendingProfileModel=null;
   const modelOverride=S._pendingProfileModel;
+  let m=S.session.model||'';
   if(modelOverride){
     S._pendingProfileModel=null;
-    _applyModelToDropdown(modelOverride,$('modelSelect'));
+    _applyModelToDropdown(modelOverride,modelSelect);
   } else {
-    const m=S.session.model||'';
-    const applied=_applyModelToDropdown(m,$('modelSelect'));
+    const applied=_applyModelToDropdown(m,modelSelect);
     // If the model isn't in the current provider list, add it as a visually marked
     // "(unavailable)" entry so the session value is preserved without misleading the user.
     // Selecting it will still attempt to send (same as before), but the label makes
@@ -608,30 +621,185 @@ function syncTopbar(){
       opt.textContent=getModelLabel(m)+t('model_unavailable');
       opt.style.color='var(--muted, #888)';
       opt.title=t('model_unavailable_title');
-      $('modelSelect').appendChild(opt);
-      $('modelSelect').value=m;
+      modelSelect.appendChild(opt);
+      modelSelect.value=m;
     }
   }
   // Show Clear button only when session has messages
-  const clearBtn=$('btnClearConv');
-  if(clearBtn) clearBtn.style.display=(S.messages&&S.messages.filter(msg=>msg.role!=='tool').length>0)?'':'none';
-  const displayModel=$('modelSelect').value||m;
+  if(clearBtn) clearBtn.style.display=(S.messages&&S.messages.filter(msg=>msg.role!=='tool').length>0)?'':'';
+  const displayModel=(modelSelect&&modelSelect.value)||m;
   $('modelChip').textContent=getModelLabel(displayModel);
   const ws=S.session.workspace||'';
-  // Update sidebar workspace display
-  const sidebarName=$('sidebarWsName');
-  const sidebarPath=$('sidebarWsPath');
-  if(sidebarName){
-    sidebarName.textContent=getWorkspaceFriendlyName(ws);
-  }
-  if(sidebarPath){
-    sidebarPath.textContent=ws;
-  }
-  // modelSelect already set above
-  // Update profile chip label
-  const profileLabel=$('profileChipLabel');
+  if(sidebarName) sidebarName.textContent=getWorkspaceFriendlyName(ws);
+  if(sidebarPath) sidebarPath.textContent=ws;
   if(profileLabel) profileLabel.textContent=S.activeProfile||'default';
+  _fetchRateLimits().catch(()=>{});
 }
+
+const _RATE_LIMIT_CACHE_MS=45*1000;
+
+function _rateLimitSeverity(pct){
+  const n=Number(pct||0);
+  if(n<=15)return'danger';
+  if(n<=35)return'warn';
+  return'';
+}
+
+function _fmtRateLimitPct(pct){
+  const n=Number(pct||0);
+  return `${Math.max(0,Math.round(n))}% remaining`;
+}
+
+function _fmtRateLimitReset(ts){
+  const n=Number(ts||0);
+  if(!n)return'Unknown';
+  return new Date(n*1000).toLocaleString([], {month:'short',day:'numeric',hour:'numeric',minute:'2-digit',second:'2-digit'});
+}
+
+function _fmtRateLimitCountdown(ts){
+  const secs=Math.max(0,Math.round(Number(ts||0)-Date.now()/1000));
+  if(secs<60)return `${secs}s`;
+  if(secs<3600){
+    const m=Math.floor(secs/60), s=secs%60;
+    return s?`${m}m ${s}s`:`${m}m`;
+  }
+  if(secs<86400){
+    const h=Math.floor(secs/3600), m=Math.floor((secs%3600)/60);
+    return m?`${h}h ${m}m`:`${h}h`;
+  }
+  const d=Math.floor(secs/86400), h=Math.floor((secs%86400)/3600);
+  return h?`${d}d ${h}h`:`${d}d`;
+}
+
+function _rateLimitWindowCard(win,title){
+  if(!win)return'';
+  const severity=_rateLimitSeverity(win.remaining_percent);
+  const fillClass=severity?`rate-limit-fill ${severity}`:'rate-limit-fill';
+  return `
+    <div class="rate-limit-card">
+      <div class="rate-limit-card-head">
+        <div class="rate-limit-card-title">${esc(title)}</div>
+        <div class="rate-limit-card-tag">${esc(win.window_short||'window')}</div>
+      </div>
+      <div class="rate-limit-metric">${esc(_fmtRateLimitPct(win.remaining_percent))}</div>
+      <div class="rate-limit-metric-sub">Resets in ${esc(_fmtRateLimitCountdown(win.reset_at))}</div>
+      <div class="rate-limit-track"><div class="${fillClass}" style="width:${Math.max(0,Math.min(100,Number(win.remaining_percent||0)))}%"></div></div>
+      <div class="rate-limit-row"><span>Window</span><span>${esc(win.window_label||'Unknown')}</span></div>
+      <div class="rate-limit-row"><span>Resets at</span><span>${esc(_fmtRateLimitReset(win.reset_at))}</span></div>
+    </div>`;
+}
+
+function _renderRateLimitPopover(data){
+  const pop=$('rateLimitPopover');
+  if(!pop)return;
+  if(!data||!data.supported){
+    pop.innerHTML='';
+    return;
+  }
+  if(!data.available){
+    pop.innerHTML=`
+      <div class="rate-limit-title"><span>Rate Limits Remaining</span><span>${esc((data.model||'').split('/').pop()||'Codex')}</span></div>
+      <div class="rate-limit-note warn">${esc(data.error||data.message||'Rate limit data is not available right now.')}</div>`;
+    return;
+  }
+  const plan=[data.plan_type,data.active_limit].filter(Boolean).join(' · ');
+  const warning=data.warning?`<div class="rate-limit-note warn">Showing cached data. ${esc(data.warning)}</div>`:'';
+  const modelLabel=(data.model||'').split('/').pop()||data.model||'Codex';
+  pop.innerHTML=`
+    <div class="rate-limit-title"><span>Rate Limits Remaining</span><span>${esc(plan||modelLabel)}</span></div>
+    <div class="rate-limit-subtitle">${esc(modelLabel)}${plan?` · ${esc(plan)}`:''}</div>
+    <div class="rate-limit-grid">
+      ${_rateLimitWindowCard(data.primary,'5-hour window')}
+      ${_rateLimitWindowCard(data.secondary,'Weekly window')}
+    </div>
+    ${warning}`;
+}
+
+function closeRateLimitPopover(){
+  const pop=$('rateLimitPopover');
+  if(pop) pop.classList.remove('open');
+  if(S._rateLimitTicker){clearInterval(S._rateLimitTicker);S._rateLimitTicker=null;}
+}
+
+function _applyRateLimitData(data){
+  const wrap=$('rateLimitChipWrap');
+  const btn=$('btnRateLimits');
+  if(!wrap||!btn)return;
+  if(!data||!data.supported){
+    wrap.style.display='none';
+    closeRateLimitPopover();
+    return;
+  }
+  wrap.style.display='';
+  btn.classList.remove('warn','danger');
+  if(data.available&&data.primary){
+    const severity=_rateLimitSeverity(data.primary.remaining_percent);
+    if(severity) btn.classList.add(severity);
+    btn.title=`5h: ${_fmtRateLimitPct(data.primary.remaining_percent)} · resets ${_fmtRateLimitReset(data.primary.reset_at)}\nWeekly: ${_fmtRateLimitPct((data.secondary||{}).remaining_percent)} · resets ${_fmtRateLimitReset((data.secondary||{}).reset_at)}`;
+  }else{
+    btn.title=data.error||data.message||'Rate limit data unavailable';
+  }
+  if($('rateLimitPopover')?.classList.contains('open')) _renderRateLimitPopover(data);
+}
+
+async function _fetchRateLimits(opts={}){
+  const force=!!opts.force;
+  const sessionId=(S.session&&S.session.session_id)||'';
+  const selectedModel=(S.session&&S.session.model)||(($('modelSelect')||{}).value||'');
+  const cacheKey=`${sessionId}|${selectedModel}`;
+  if(!force&&S._rateLimitState&&S._rateLimitState.key===cacheKey&&(Date.now()-S._rateLimitState.fetchedAt)<_RATE_LIMIT_CACHE_MS){
+    _applyRateLimitData(S._rateLimitState.payload);
+    return S._rateLimitState.payload;
+  }
+  if(S._rateLimitInflight) return S._rateLimitInflight;
+  const qs=new URLSearchParams();
+  if(sessionId) qs.set('session_id',sessionId);
+  if(selectedModel) qs.set('model',selectedModel);
+  if(force) qs.set('force','1');
+  const url=`/api/rate_limits${qs.toString()?`?${qs.toString()}`:''}`;
+  S._rateLimitInflight=api(url).then(data=>{
+    S._rateLimitState={key:cacheKey,payload:data,fetchedAt:Date.now()};
+    _applyRateLimitData(data);
+    return data;
+  }).catch(err=>{
+    const fallback=S._rateLimitState&&S._rateLimitState.key===cacheKey?S._rateLimitState.payload:null;
+    if(fallback){
+      _applyRateLimitData(fallback);
+      return fallback;
+    }
+    _applyRateLimitData({supported:false,error:err.message});
+    throw err;
+  }).finally(()=>{S._rateLimitInflight=null;});
+  return S._rateLimitInflight;
+}
+
+function _startRateLimitTicker(){
+  if(S._rateLimitTicker) clearInterval(S._rateLimitTicker);
+  S._rateLimitTicker=setInterval(()=>{
+    if(!$('rateLimitPopover')?.classList.contains('open')) return;
+    if(S._rateLimitState?.payload) _renderRateLimitPopover(S._rateLimitState.payload);
+  },1000);
+}
+
+async function toggleRateLimitPopover(){
+  const wrap=$('rateLimitChipWrap');
+  const pop=$('rateLimitPopover');
+  if(!wrap||!pop) return;
+  if(pop.classList.contains('open')){closeRateLimitPopover();return;}
+  try{
+    const data=await _fetchRateLimits({force:true});
+    if(!data||!data.supported){showToast(data?.message||'Rate limits are not available for this provider.');return;}
+    _renderRateLimitPopover(data);
+    pop.classList.add('open');
+    _startRateLimitTicker();
+  }catch(e){
+    showToast(`Rate limits: ${e.message}`);
+  }
+}
+
+document.addEventListener('click', e => {
+  if (!e.target.closest('#rateLimitChipWrap')) closeRateLimitPopover();
+});
 
 function msgContent(m){
   // Extract plain text content from a message for filtering

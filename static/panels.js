@@ -12,11 +12,174 @@ async function switchPanel(name) {
   // Lazy-load panel data
   if (name === 'tasks') await loadCrons();
   if (name === 'skills') await loadSkills();
+  if (name === 'usage') await loadUsageDashboard();
   if (name === 'memory') await loadMemory();
   if (name === 'workspaces') await loadWorkspacesPanel();
   if (name === 'profiles') await loadProfilesPanel();
   if (name === 'todos') loadTodos();
 }
+
+function _usageFmtInt(n){
+  return new Intl.NumberFormat().format(Number(n||0));
+}
+
+function _usageFmtCost(n){
+  const v=Number(n||0);
+  if(!isFinite(v)||v<=0) return '$0.00';
+  return '$'+(v<0.01?v.toFixed(4):v.toFixed(2));
+}
+
+function _usageFmtDurationHours(hours){
+  const h=Number(hours||0);
+  if(!isFinite(h)||h<=0) return '0m';
+  const totalMinutes=Math.round(h*60);
+  const days=Math.floor(totalMinutes/1440);
+  const remAfterDays=totalMinutes%1440;
+  const hrs=Math.floor(remAfterDays/60);
+  const mins=remAfterDays%60;
+  if(days>0) return `~${days}d ${hrs}h`;
+  if(hrs>0) return `~${hrs}h ${mins}m`;
+  return `~${mins}m`;
+}
+
+function _usageRenderBars(items, keyLabel, keyCount){
+  const max=Math.max(1,...items.map(i=>Number(i[keyCount]||0)));
+  return `<div class="usage-bars">${items.map(item=>{
+    const count=Number(item[keyCount]||0);
+    const pct=Math.max(0,Math.min(100,Math.round(count/max*100)));
+    return `<div class="usage-bar-row">
+      <div>${esc(item[keyLabel])}</div>
+      <div class="usage-bar-track"><div class="usage-bar-fill" style="width:${pct}%"></div></div>
+      <div>${_usageFmtInt(count)}</div>
+    </div>`;
+  }).join('')}</div>`;
+}
+
+function _usageUpdateSourceOptions(sources){
+  const sel=$('usageSource');
+  if(!sel||!Array.isArray(sources)) return;
+  const current=sel.value;
+  const known=new Set(Array.from(sel.options).map(o=>o.value));
+  for(const src of sources){
+    if(!src||known.has(src)) continue;
+    const opt=document.createElement('option');
+    opt.value=src;
+    opt.textContent=src.charAt(0).toUpperCase()+src.slice(1);
+    sel.appendChild(opt);
+  }
+  sel.value=current;
+}
+
+async function loadUsageDashboard(force){
+  const panel=$('usagePanel');
+  if(!panel) return;
+  const daysSel=$('usageDays');
+  const sourceSel=$('usageSource');
+  const days=parseInt((daysSel&&daysSel.value)||'30',10)||30;
+  const source=(sourceSel&&sourceSel.value)||'';
+  if(force||!panel.dataset.loaded){
+    panel.innerHTML='<div style="padding:12px;color:var(--muted);font-size:12px">Loading usage dashboard...</div>';
+  }
+  try{
+    const qs=`/api/insights?days=${encodeURIComponent(days)}${source?`&source=${encodeURIComponent(source)}`:''}`;
+    const data=await api(qs);
+    _usageUpdateSourceOptions(data.sources||[]);
+    if(!data.available){
+      panel.innerHTML=`<div class="usage-note warn">${esc(data.error||'Insights are not available yet.')}</div>`;
+      panel.dataset.loaded='1';
+      return;
+    }
+    const report=data.report||{};
+    const ov=report.overview||{};
+    if(report.empty){
+      panel.innerHTML=`<div class="usage-empty">No usage data found for the selected window.</div>`;
+      panel.dataset.loaded='1';
+      return;
+    }
+    const syncNote=data.sync_to_insights
+      ? '<div class="usage-note">WebUI usage sync to /insights is enabled, so browser sessions are included in this dashboard.</div>'
+      : '<div class="usage-note warn">WebUI sync to /insights is currently off. CLI, Telegram, and other Hermes sessions still appear here, but browser-session totals may be incomplete until you enable “Sync usage to /insights” in Settings.</div>';
+    const dateRange=(ov.date_range_start&&ov.date_range_end)
+      ? `${new Date(ov.date_range_start*1000).toLocaleDateString()} - ${new Date(ov.date_range_end*1000).toLocaleDateString()}`
+      : `Last ${days} days`;
+    const models=(report.models||[]).slice(0,8);
+    const tools=(report.tools||[]).slice(0,8);
+    const platforms=(report.platforms||[]);
+    const byDay=((report.activity||{}).by_day||[]);
+    const topSessions=(report.top_sessions||[]);
+    panel.innerHTML=`
+      ${syncNote}
+      <div class="usage-note">Window: ${esc(dateRange)}${source?` · Source filter: ${esc(source)}`:''}</div>
+      <div class="usage-grid">
+        <div class="usage-card"><div class="usage-card-title">Total tokens</div><div class="usage-metric">${_usageFmtInt(ov.total_tokens)}</div><div class="usage-sub">In ${_usageFmtInt(ov.total_sessions)} sessions</div></div>
+        <div class="usage-card"><div class="usage-card-title">Estimated cost</div><div class="usage-metric">${_usageFmtCost(ov.estimated_cost)}</div><div class="usage-sub">Known-pricing sessions: ${_usageFmtInt(ov.included_cost_sessions||0)}</div></div>
+        <div class="usage-card"><div class="usage-card-title">Messages</div><div class="usage-metric">${_usageFmtInt(ov.total_messages)}</div><div class="usage-sub">Users ${_usageFmtInt(ov.user_messages)} · Tools ${_usageFmtInt(ov.tool_messages)}</div></div>
+        <div class="usage-card"><div class="usage-card-title">Active time</div><div class="usage-metric">${_usageFmtDurationHours(ov.total_hours)}</div><div class="usage-sub">Avg session ${_usageFmtDurationHours((ov.avg_session_duration||0)/3600)}</div></div>
+      </div>
+
+      <div class="usage-section">
+        <div class="usage-section-header"><span>Overview</span><span>${_usageFmtInt(ov.total_tool_calls||0)} tool calls</span></div>
+        <div class="usage-section-body">
+          <table class="usage-table">
+            <tbody>
+              <tr><td>Input tokens</td><td class="num">${_usageFmtInt(ov.total_input_tokens)}</td><td>Output tokens</td><td class="num">${_usageFmtInt(ov.total_output_tokens)}</td></tr>
+              <tr><td>Cache read</td><td class="num">${_usageFmtInt(ov.total_cache_read_tokens)}</td><td>Cache write</td><td class="num">${_usageFmtInt(ov.total_cache_write_tokens)}</td></tr>
+              <tr><td>Avg messages/session</td><td class="num">${(Number(ov.avg_messages_per_session||0)).toFixed(1)}</td><td>Avg tokens/session</td><td class="num">${_usageFmtInt(Math.round(Number(ov.avg_tokens_per_session||0)))}</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="usage-section">
+        <div class="usage-section-header"><span>Platforms</span><span>${platforms.length} sources</span></div>
+        <div class="usage-section-body">
+          ${platforms.length?`<table class="usage-table"><thead><tr><th>Platform</th><th class="num">Sessions</th><th class="num">Messages</th><th class="num">Tokens</th></tr></thead><tbody>${platforms.map(p=>`<tr><td>${esc(p.platform)}</td><td class="num">${_usageFmtInt(p.sessions)}</td><td class="num">${_usageFmtInt(p.messages)}</td><td class="num">${_usageFmtInt(p.total_tokens)}</td></tr>`).join('')}</tbody></table>`:'<div class="usage-empty">No platform data yet.</div>'}
+        </div>
+      </div>
+
+      <div class="usage-section">
+        <div class="usage-section-header"><span>Models</span><span>Top ${models.length}</span></div>
+        <div class="usage-section-body">
+          ${models.length?`<table class="usage-table"><thead><tr><th>Model</th><th class="num">Sessions</th><th class="num">Tokens</th><th class="num">Cost</th></tr></thead><tbody>${models.map(m=>`<tr><td>${esc(m.model)}</td><td class="num">${_usageFmtInt(m.sessions)}</td><td class="num">${_usageFmtInt(m.total_tokens)}</td><td class="num">${m.has_pricing?_usageFmtCost(m.cost):'N/A'}</td></tr>`).join('')}</tbody></table>`:'<div class="usage-empty">No model data yet.</div>'}
+        </div>
+      </div>
+
+      <div class="usage-section">
+        <div class="usage-section-header"><span>Top tools</span><span>${tools.length} shown</span></div>
+        <div class="usage-section-body">
+          ${tools.length?`<table class="usage-table"><thead><tr><th>Tool</th><th class="num">Calls</th><th class="num">Share</th></tr></thead><tbody>${tools.map(t=>`<tr><td>${esc(t.tool)}</td><td class="num">${_usageFmtInt(t.count)}</td><td class="num">${Number(t.percentage||0).toFixed(1)}%</td></tr>`).join('')}</tbody></table>`:'<div class="usage-empty">No tool usage found in this window.</div>'}
+        </div>
+      </div>
+
+      <div class="usage-section">
+        <div class="usage-section-header"><span>Activity by day</span><span>${_usageFmtInt((report.activity||{}).active_days||0)} active days</span></div>
+        <div class="usage-section-body">
+          ${byDay.length?_usageRenderBars(byDay,'day','count'):'<div class="usage-empty">No activity data yet.</div>'}
+        </div>
+      </div>
+
+      <div class="usage-section">
+        <div class="usage-section-header"><span>Notable sessions</span><span>${topSessions.length}</span></div>
+        <div class="usage-section-body">
+          ${topSessions.length?`<div class="usage-top-list">${topSessions.map(item=>`<div class="usage-top-item"><div><div class="usage-top-label">${esc(item.label)}</div><div class="usage-top-meta">${esc(item.date||'')} · ${esc(item.session_id||'')}</div></div><div>${esc(item.value||'')}</div></div>`).join('')}</div>`:'<div class="usage-empty">No notable sessions in this window.</div>'}
+        </div>
+      </div>`;
+    panel.dataset.loaded='1';
+  }catch(e){
+    panel.innerHTML=`<div class="usage-note warn">Failed to load usage dashboard: ${esc(e.message)}</div>`;
+  }
+}
+
+(function(){
+  const bind=()=>{
+    const days=$('usageDays');
+    const source=$('usageSource');
+    if(days&&!days.dataset.bound){days.dataset.bound='1';days.addEventListener('change',()=>loadUsageDashboard(true));}
+    if(source&&!source.dataset.bound){source.dataset.bound='1';source.addEventListener('change',()=>loadUsageDashboard(true));}
+  };
+  if(document.readyState==='loading') document.addEventListener('DOMContentLoaded', bind, {once:true});
+  else bind();
+})();
 
 // ── Cron panel ──
 async function loadCrons() {
