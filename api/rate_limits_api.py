@@ -90,6 +90,24 @@ def _parse_codex_headers(headers: Mapping[str, str], provider: str, model: str) 
     }
 
 
+def _looks_like_codex_model(model: str) -> bool:
+    model = (model or '').strip().lower()
+    if not model:
+        return False
+    bare = model.split('/', 1)[-1]
+    return bare.startswith(('gpt-', 'o1', 'o3', 'o4', 'codex-'))
+
+
+def _codex_credentials_available() -> bool:
+    _ensure_agent_on_syspath()
+    try:
+        from hermes_cli.auth import resolve_codex_runtime_credentials
+        creds = resolve_codex_runtime_credentials()
+        return bool(creds.get('api_key') and creds.get('base_url'))
+    except Exception:
+        return False
+
+
 def _resolve_model_and_provider(session_id: str | None, model_hint: str | None) -> tuple[str, str | None]:
     model = model_hint or ''
     if not model and session_id:
@@ -109,6 +127,8 @@ def _resolve_model_and_provider(session_id: str | None, model_hint: str | None) 
 
     _, provider, _ = resolve_model_provider(model)
     provider = (provider or '').strip().lower() or None
+    if provider is None and _looks_like_codex_model(model) and _codex_credentials_available():
+        provider = 'openai-codex'
     return model, provider
 
 

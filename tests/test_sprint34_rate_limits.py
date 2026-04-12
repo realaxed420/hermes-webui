@@ -72,3 +72,15 @@ def test_get_rate_limits_degrades_gracefully_when_provider_is_not_codex(monkeypa
     assert data["supported"] is False
     assert data["provider"] == "anthropic"
     assert "Codex" in data.get("message", "")
+
+
+def test_resolve_model_and_provider_assumes_codex_for_bare_gpt_models_when_credentials_exist(monkeypatch):
+    from api.rate_limits_api import _resolve_model_and_provider
+
+    monkeypatch.setattr('api.rate_limits_api.resolve_model_provider', lambda model: (model, None, None))
+    monkeypatch.setattr('api.rate_limits_api._codex_credentials_available', lambda: True)
+    monkeypatch.setattr('api.rate_limits_api._looks_like_codex_model', lambda model: True)
+
+    model, provider = _resolve_model_and_provider(session_id=None, model_hint='gpt-5.4')
+    assert model == 'gpt-5.4'
+    assert provider == 'openai-codex'
